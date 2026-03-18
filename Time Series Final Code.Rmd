@@ -1,0 +1,436 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+# Packages & Clearing Memory
+```{r}
+rm(list = ls())
+library(dplyr)
+library(ggplot2)
+library(tibble) 
+library(tsibble)
+library(tidyverse)
+library(feasts) 
+library(fable)
+library(forecast)
+library(lubridate)
+library(tseries)
+```
+
+# Loading DF
+```{r}
+energy <- read.csv("energy_F2025.csv")
+```
+
+# Total Daily Average
+```{r}
+daily <- energy %>% 
+  mutate(date = lubridate::mdy_hm(datetime_beginning_ept),
+         Day = as.Date(lubridate::floor_date(date, "day"))) %>% # Getting Day Values
+  group_by(Day) %>%
+  summarise(daily_total = sum(mw, na.rm = TRUE)) %>% # Summing together to get daily energy usage
+  as_tsibble(index = Day) # Turning into Tsibble
+
+train <- daily |>
+  filter(Day >= ymd("2018-08-01"),
+         Day <= ymd("2023-08-31"))
+
+validate <- daily |>
+  filter(Day >= ymd("2023-09-01"),
+         Day <= ymd("2024-08-31"))
+
+test <- daily |>
+  filter(Day >= ymd("2024-09-01"),
+         Day <= ymd("2025-08-31"))
+
+train <- train %>%
+  mutate(
+    day_of_week = wday(Day, label = TRUE, abbr = TRUE)
+  )
+
+validate <- validate %>%
+  mutate(
+    day_of_week = wday(Day, label = TRUE, abbr = TRUE)
+  )
+```
+
+```{r Decomposition}
+dcmp <- train %>%
+  model(stl = STL(daily_total)) %>%
+  components() 
+
+dcmp %>%
+  autoplot() +
+  labs(
+    title = "Time Series Decomposition",
+    subtitle = "Trend, Seasonal, and Remainder Components",
+    x = "Date",
+    y = "Value"
+  ) +
+  theme(
+    plot.title = element_text(size = 14, hjust = 0.5),
+    strip.text = element_text(size = 6.5)
+  )
+
+ggsave("decomp.png", height = 5, width = 7, units = "in")
+
+```
+
+```{r ESM Model}
+daily_fit <- train |>  # Running variety of ESM models
+  model(    
+    SES = ETS(daily_total ~ error("A") + trend("N") + season("N")),    
+    Linear = ETS(daily_total ~ error("A") + trend("A") + season("N")),    
+    `Damped Linear` = ETS(daily_total ~ error("A") + trend("Ad") + season("N")),    
+    HWAdd= ETS(daily_total ~ error("A") + trend("A") + season("A")),    
+    HWMult = ETS(daily_total ~ error("M") + trend("A") + season("M")),
+    Auto = ETS(daily_total)
+      
+)
+
+daily_test <- daily_fit %>% forecast(new_data = validate) # Forecasting
+accuracy(daily_test, validate)
+
+```
+
+```{r ESM Model Graph}
+ggplot() +
+  geom_line(data = validate, aes(x = Day, y = daily_total, color = "True Value")) +
+  geom_line(data = daily_test, aes(x = Day, y = .mean, color = "Forecasted"), linewidth = .15) +
+  theme_classic() +
+  labs(
+    y = "Daily Energy Usage",
+    x = "Day",
+    color = "Legend"
+  )
+
+ggsave("MNA_forecast.png", height = 4.5, width = 7, units = "in")
+```
+
+```{r Unit Root Testing}
+# KPSS and Ndiffs on raw data
+train %>% features(daily_total, unitroot_kpss) 
+
+train %>% features(daily_total, unitroot_ndiffs)
+
+# Calculating Fs statistic as nsdiff will not provide applicable values due to S values
+Fs <- max(0, 1 - var(dcmp$remainder, na.rm = TRUE) /
+                 var(dcmp$season_year + dcmp$remainder, na.rm = TRUE))
+
+cat("Fs =", Fs, "\n")
+
+train <- train %>% # Calculating difference
+  mutate(first_diff = difference(daily_total),
+         seasonal_diff = difference(daily_total, lag = 7))
+
+# KPSS and Ndiffs on differenced data
+train %>% features(seasonal_diff, unitroot_kpss)
+
+train %>% features(seasonal_diff, unitroot_ndiffs)
+
+```
+
+```{r Autocorrelation Plots}
+# ACF on seasonally differenced data
+acf_vals <- ACF(train, seasonal_diff, lag_max = 28)
+acf_plot <- ggplot(acf_vals, aes(x = lag, y = acf)) +
+  geom_col(fill = "steelblue", width = 0.8) +
+  geom_hline(yintercept = 0) +
+  geom_hline(yintercept = c(-1.96 / sqrt(nrow(train)), 1.96 / sqrt(nrow(train))), # Creating 95% confidence interval
+             linetype = "dashed", color = "red") +
+  scale_x_continuous(breaks = seq(0, 28, 7)) +
+  labs(
+    x = "Lags",
+    y = "ACF"
+  ) +
+  theme_classic()
+
+ggsave("ACF_plot.png", width = 7, height = 4.5, units = "in")
+```
+
+```{r Partial Autocorrelation Plot}
+# PACF on seasonally differenced data
+pacf_vals <- PACF(train, seasonal_diff, lag_max = 28)
+
+pacf_plot <- ggplot(pacf_vals, aes(x = lag, y = pacf)) +
+  geom_col(fill = "steelblue", width = 0.8) +
+  geom_hline(yintercept = 0) +
+  geom_hline(yintercept = c(-1.96 / sqrt(nrow(train)), 1.96 / sqrt(nrow(train))),
+             linetype = "dashed", color = "red") +
+  scale_x_continuous(breaks = seq(0, 28, 7)) +
+  labs(
+    x = "Lags",
+    y = "PACF"
+  ) +
+  theme_classic()
+
+ggsave("PACF_plot.png", width = 7, height = 4.5, units = "in")
+```
+
+```{r Side by Side ACF and PACF charts}
+library(patchwork)
+
+(acf_plot | pacf_plot) +
+  plot_annotation(
+    theme = theme(
+      plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
+      plot.caption = element_text(hjust = 0.5, size = 9, face = "italic")
+    )
+  )
+  
+ggsave("pic.png", width = 7, height = 4, units = "in")
+```
+
+```{r Seasonally Differenced ARIMA}
+SARIMA_diff <- train %>%
+  model(
+    sar_101 = ARIMA(daily_total ~ 0 + pdq(1,0,1) + PDQ(0,1,0, period = 7)),
+    sar_102 = ARIMA(daily_total ~ 0 + pdq(1,0,2) + PDQ(0,1,0, period = 7)),
+    sar_106 = ARIMA(daily_total ~ 0 + pdq(1,0,6) + PDQ(0,1,0, period = 7)),
+    sar_201 = ARIMA(daily_total ~ 0 + pdq(2,0,1) + PDQ(0,1,0, period = 7)),
+    sar_202 = ARIMA(daily_total ~ 0 + pdq(2,0,2) + PDQ(0,1,0, period = 7)),
+    sar_206 = ARIMA(daily_total ~ 0 + pdq(2,0,6) + PDQ(2,1,1, period = 7)),
+    sar_701 = ARIMA(daily_total ~ 0 + pdq(7,0,1) + PDQ(0,1,0, period = 7)),
+    sar_702 = ARIMA(daily_total ~ 0 + pdq(7,0,2) + PDQ(0,1,0, period = 7)),
+    sar_706 = ARIMA(daily_total ~ 0 + pdq(7,0,6) + PDQ(2,1,0, period = 7)),
+    auto = ARIMA(daily_total ~ pdq(,0,) + PDQ(,1,))
+  )
+
+
+report(SARIMA_diff %>% select(sar_206))
+
+SARIMA_diff_for <- forecast(SARIMA_diff, h = 366)
+
+accuracy(SARIMA_diff_for, validate)
+
+resid <- SARIMA_diff %>%
+  select(sar_206) %>%
+  augment()
+
+resid %>%
+  features(.resid, ljung_box, lag = 56, dof = 8)
+```
+
+```{r Seasonal Dummy Variables}
+# Testing to see if after seasonal dummies, if a trend difference needs to be taken
+train %>%
+  mutate(resid_season = residuals(lm(daily_total ~ factor(day_of_week)))) %>%
+  features(resid_season, unitroot_kpss)
+
+model_SD_ARIMA <- train %>%
+ model(
+    SD_101 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(1,1,1) + PDQ(D = 0)),
+    SD_102 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(1,1,2) + PDQ(D = 0)),
+    SD_106 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(1,1,6) + PDQ(D = 0)),
+    SD_201 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(2,1,1) + PDQ(D = 0)),
+    SD_202 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(2,1,2) + PDQ(D = 0)),
+    SD_206 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(2,1,6) + PDQ(D = 0)),
+    SD_701 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(7,1,1) + PDQ(D = 0)),
+    SD_702 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(7,1,2) + PDQ(D = 0)),
+    SD_706 = ARIMA(daily_total ~ 1 + factor(day_of_week) + pdq(7,1,6) + PDQ(D = 0)),
+    SD_Auto = ARIMA(daily_total ~ 1 + factor(day_of_week) + PDQ(D = 0))
+   )
+
+report(model_SD_ARIMA %>% select(SD_Auto))
+
+model_SD_ARIMA_for <- forecast(model_SD_ARIMA, new_data = validate)
+
+accuracy(model_SD_ARIMA_for, validate)
+
+resid <- model_SD_ARIMA %>%
+  select(SD_Auto) %>%
+  augment()
+
+resid %>%
+  features(.resid, ljung_box, lag = 52, dof = 4)
+
+resid <- residuals(model_SD_ARIMA %>% select(SD_Auto))
+
+ggplot(resid, aes(x = Day, y = .resid)) +
+  geom_point() +
+  theme_bw() +
+  scale_y_continuous(
+  limits = c(-50000, 75000),
+    breaks = seq(-50000, 75000, 25000)
+  ) +
+  labs(
+    x = "Daily Data Points",
+    y = "Residuals"
+  )
+
+ggsave('dummy_var.png', height = 4.5, width = 7, units = "in")
+
+```
+
+
+```{r Single Fourier Term Model}
+one_fourier <- train %>%
+  model(
+ 'K = 1' = ARIMA(daily_total ~ trend() + fourier(K = 1, period = 7)),
+ 'K = 2' = ARIMA(daily_total ~ trend() + fourier(K = 2, period = 7)),
+ 'K = 3' = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7))
+ )
+
+report(one_fourier)
+
+one_fourier_for <- forecast(one_fourier, new_data = validate)
+
+accuracy(one_fourier_for, validate)
+
+resid <- residuals(one_fourier %>% select(`K = 3`))
+
+ggplot(resid, aes(x = Day, y = .resid)) +
+  geom_point() +
+  theme_bw() +
+    scale_y_continuous(
+  limits = c(-50000, 75000),
+    breaks = seq(-50000, 75000, 25000)
+    ) + 
+  labs(
+    x = "Daily Data Points",
+    y = "Residuals"
+  )
+
+ggsave("single_fourier_residuals.png", height = 4.5, width = 7, units = "in")
+```
+
+```{r Determining best K value for yearly fourier term}
+results <- tibble(Kyear = integer(), AICc = numeric())
+
+# K values for test
+Kyear_vals <- 1:15 # What we are testing
+
+# Loop over both
+
+for (Kyear in Kyear_vals) {
+    
+  # Model with trend, weekly seasonality and yearly seasonality
+  fit <- train %>%
+    model(
+      fit = ARIMA(daily_total ~ trend() + 
+                  fourier(K = 3, period = 7) +
+                  fourier(K = Kyear, period = 365.25))
+      )
+    aicc_val <- glance(fit)$AICc # Metric we are using (AICc)
+    
+    # Store results
+    results <- bind_rows(results, tibble(Kyear, AICc = aicc_val))
+  }
+
+
+# Find the best one
+best_combo <- results %>% slice_min(AICc, n = 1)
+best_combo
+```
+```{r Fourier Model with Weekly and Yearly seasonality}
+# Trying combination of AR and MA terms in Fourier model
+best_fourier <- train %>%
+  model(
+    AR1_MA1 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(1, 0, 1) + PDQ(0,0,0)),
+    AR1_MA2 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(1, 0, 2)+ PDQ(0,0,0)),
+    AR1_MA6 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(1, 0, 6)+ PDQ(0,0,0)),
+    AR2_MA1 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(2, 0, 1)+ PDQ(0,0,0)),
+    AR2_MA2 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(2, 0, 2)+ PDQ(0,0,0)),
+    AR2_MA6 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(2, 0, 6)+ PDQ(0,0,0)),
+    AR6_MA1 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(6, 0, 1)+ PDQ(0,0,0)),
+    AR6_MA2 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(6, 0, 2)+ PDQ(0,0,0)),
+    AR6_MA6 = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                      fourier(K = 11, period = 365.25) + pdq(6, 0, 6)+ PDQ(0,0,0)),
+    auto = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                   fourier(K = 11, period = 365.25))
+  )
+
+report(best_fourier)
+
+best_fourier_for <- forecast(best_fourier, new_data = validate)
+
+accuracy(best_fourier_for, validate)
+
+resid <- residuals(best_fourier %>% select(auto))
+
+ggplot(resid, aes(x = Day, y = .resid)) +
+  geom_point() +
+  theme_bw() +
+  scale_y_continuous(
+  limits = c(-50000, 75000),
+    breaks = seq(-50000, 75000, 25000)
+  ) +
+  labs(
+    x = "Daily Data Points",
+    y = "Residuals"
+  )
+
+ggsave("two_fourier_residuals.png", height = 4.5, width = 7, units = "in")
+
+resid <- best_fourier %>%
+  select(auto) %>%
+  augment()
+
+resid %>%
+  features(.resid, ljung_box, lag = 52, dof = 4)
+
+# Testing residuals
+shapiro.test(resid$.resid)
+
+ggplot(resid, aes(sample = .resid)) +
+  stat_qq() +
+  stat_qq_line() +
+  labs(title = "Q-Q Plot of Residuals")
+
+library(lmtest)
+
+# Convert to a regular vector for lmtest
+resid_vec <- resid$.resid
+fitted_vec <- resid$.fitted
+
+bptest(lm(resid_vec ~ fitted_vec))
+```
+
+
+```{r Final Model Table}
+final_models <-  train %>%
+  model(
+    "ESM Model" = ETS(daily_total),
+    "Seasonal ARIMA" = ARIMA(daily_total ~ 0 + pdq(2,0,6) + PDQ(0,1,0, period = 7)),
+    "Seasonal ARIMA with Seasonal Dummies" = ARIMA(daily_total ~ 1 + factor(day_of_week) + PDQ(0,0, 0)),
+    "Weekly Lag Fourier" = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7)),
+    'Weekly and Yearly Lag Fourier' = ARIMA(daily_total ~ trend() + fourier(K = 3, period = 7) + 
+                   fourier(K = 11, period = 365.25))
+  )
+
+final_models_forecast <- forecast(final_models, new_data = validate)
+
+acc_table <- accuracy(final_models_forecast, validate) %>%
+  select(.model, MAE, MAPE) %>%
+  arrange(MAE) %>%
+  rename(
+    "Model" = .model
+  ) %>%
+  mutate(
+    MAE = round(MAE, 3),
+    MAPE = round(MAPE, 3)
+  )
+
+library(stargazer)
+
+stargazer(
+  acc_table,
+  type = "text",
+  summary = FALSE,
+  title = "Model Accuracy Comparison",
+  rownames = FALSE,
+  digits = 2,
+  covariate.labels = c("Model", "MAE", "MAPE"),
+  column.sep.width = "7pt" 
+)
+```
+
